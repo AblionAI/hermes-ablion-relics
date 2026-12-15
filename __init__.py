@@ -107,21 +107,30 @@ def _normalize_relic_slugs(raw_relics) -> list[str]:
     return slugs
 
 
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    """Never replay a Relic request, even on the same origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise urllib.error.URLError("ABLION API redirect refused")
+
+
 def _request_json(method: str, path: str, *, api_key: str = "", payload: dict | None = None, timeout: int = 60) -> dict:
     url = f"{API_BASE_URL}{path}"
     headers = {
         "Accept": "application/json",
         "User-Agent": "hermes-ablion-relics/1.0.0",
     }
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     body_bytes = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    if api_key:
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    opener = urllib.request.build_opener(_RejectRedirects())
+    with opener.open(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
     parsed = json.loads(raw) if raw else {}
     return parsed if isinstance(parsed, dict) else {"data": parsed}
