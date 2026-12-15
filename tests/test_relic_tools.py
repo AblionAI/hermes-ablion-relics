@@ -3,8 +3,12 @@
 import importlib.util
 import io
 import json
+from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.response import addinfourl
+
+import pytest
 
 
 def _load_plugin_module():
@@ -70,7 +74,7 @@ def test_relic_catalog_filters_by_kind_and_query(monkeypatch):
             },
         ],
     }
-    with patch("urllib.request.urlopen", return_value=_FakeHttpResponse(sample)) as mocked:
+    with patch("urllib.request.OpenerDirector.open", return_value=_FakeHttpResponse(sample)) as mocked:
         raw = mod.handle_relic_catalog({"kind": "tool", "query": "markdown"})
     parsed = json.loads(raw)
     assert parsed["count"] == 1
@@ -89,7 +93,7 @@ def test_relic_run_sends_normalized_slugs_and_returns_output(monkeypatch):
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "Scraped summary."}}],
         "usage": {"prompt_tokens": 24, "completion_tokens": 12, "total_tokens": 36},
     }
-    with patch("urllib.request.urlopen", return_value=_FakeHttpResponse(api_reply)) as mocked:
+    with patch("urllib.request.OpenerDirector.open", return_value=_FakeHttpResponse(api_reply)) as mocked:
         raw = mod.handle_relic_run({
             "relics": ["/relic firecrawl", "live_research_tool", "firecrawl"],
             "prompt": "Summarize https://www.ablion.ai/docs",
@@ -101,6 +105,7 @@ def test_relic_run_sends_normalized_slugs_and_returns_output(monkeypatch):
     assert parsed["output"] == "Scraped summary."
     req = mocked.call_args.args[0]
     assert req.full_url == "https://api.ablion.ai/v1/chat/completions"
+    assert req.get_header("Authorization") == "Bearer test-key"
     sent_body = json.loads(req.data.decode("utf-8"))
     assert sent_body["relics"] == ["firecrawl", "live-research-tool"]
     assert sent_body["reasoning_effort"] == "medium"
@@ -112,3 +117,30 @@ def test_relic_run_errors_cleanly_when_api_key_missing(monkeypatch):
     mod = _load_plugin_module()
     parsed = json.loads(mod.handle_relic_run({"relics": ["firecrawl"], "prompt": "Test"}))
     assert "ABLION_API_KEY" in parsed["error"]
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("location", ["/moved", "https://other.invalid/moved", "http://api.ablion.ai/moved"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_authenticated_requests_refuse_redirects(monkeypatch, status, location, method):
+    monkeypatch.setenv("ABLION_API_KEY", "test-key")
+    mod = _load_plugin_module()
+    headers = Message()
+    headers["Location"] = location
+    response = addinfourl(io.BytesIO(b"private response"), headers, mod.API_BASE_URL, status)
+    response.msg = "Redirect"
+
+    # Exercise urllib's real redirect logic while keeping both HTTP and HTTPS offline.
+    with patch("urllib.request.AbstractHTTPHandler.do_open", side_effect=[response]) as send:
+        if method == "GET":
+            result = mod.handle_relic_catalog({})
+        else:
+            result = mod.handle_relic_run({"relics": ["firecrawl"], "prompt": "Test"})
+
+    send.assert_called_once()
+    request = send.call_args.args[1]
+    assert request.get_method() == method
+    assert request.get_header("Authorization") == "Bearer test-key"
+    assert response.closed
+    assert "redirect refused" in json.loads(result)["error"]
+    assert all(value not in result for value in ("test-key", location, "private response"))
